@@ -11,4 +11,4 @@ try:
     from importlib.metadata import version as _pkg_version
     __version__ = _pkg_version("nsepythonserver")
 except Exception:
-    __version__ = "2.101"
+    __version__ = "2.102"

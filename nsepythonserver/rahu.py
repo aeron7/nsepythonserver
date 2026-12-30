@@ -31,6 +31,115 @@ except ImportError:
 mode = 'vpn'  # kept for backward compatibility with code that reads rahu.mode;
               # the transport below is curl_cffi-based regardless of its value.
 
+# ---------------------------------------------------------------------------
+# Host / endpoint migration  (December 2026)
+#
+# NSE moved its entire public site from www.nseindia.com to www.nseindia.in.
+# Confirmed live:
+#   GET https://www.nseindia.com/                -> HTTP 403 (AkamaiGHost)
+#   GET https://www.nseindia.com/api/<anything>  -> HTTP 301, EMPTY body,
+#                                                   location: https://www.nseindia.in/...
+# curl_cffi follows that redirect, so this package survived the move -- but at
+# the cost of an extra hop on every single call, and any caller that does NOT
+# follow redirects (a shelled-out `curl` without -L, for instance) gets an empty
+# body, json() raises, and the failure surfaces as `KeyError: 'data'` further
+# down. We now address the live host directly.
+#
+# Separately, the legacy market-watch route was retired outright:
+#   GET https://www.nseindia.in/api/equity-stockIndices?index=... -> 302 -> /not-found
+# Its live replacement is
+#   /api/NextApi/apiClient/marketWatchApi?functionName=getIndicesData&symbol=...
+# which returns HTTP 200 but nests the rows one level deeper:
+#   {"data": {"aduCount": {...}, "data": [ ...rows... ], "marketStatus":.., "timestamp":..}}
+#
+# Rather than patch every call site, the rewrite happens in two places that all
+# requests pass through:
+#   nse_url_fix()     -- rewrites the host, and maps the retired route to NextApi
+#   nse_payload_fix() -- flattens the NextApi envelope back to the legacy
+#                        {"data": [...]} shape (and re-aliases the renamed keys)
+# so every existing caller keeps working unchanged.
+# ---------------------------------------------------------------------------
+
+NSE_BASE = "https://www.nseindia.in"
+
+# Only the main site moved. The archive hosts (archives.nseindia.com,
+# nsearchives.nseindia.com) still answer HTTP 200 on the .com name and are
+# deliberately NOT rewritten -- these prefixes are matched with startswith(),
+# so "https://archives.nseindia.com/..." never matches any of them.
+_NSE_OLD_HOSTS = (
+    "https://www.nseindia.com",
+    "http://www.nseindia.com",
+    "https://nseindia.com",
+    "http://nseindia.com",
+)
+
+# Routes that are dead on the new host too, with the reason, so nsefetch() can
+# fail fast instead of burning a pointless session re-warm + retry on each call.
+# Their callers (nse_eq/nse_fno/nse_quote) already catch NSEFetchError and fall
+# back to the NextApi equivalent, reshaped to the old return shape.
+_NSE_RETIRED_ROUTES = {
+    "/api/quote-equity": "retired (HTTP 403 Access Denied); nse_eq() falls back to NextApi getSymbolData",
+    "/api/quote-derivative": "retired (HTTP 302 -> /not-found); nse_fno() falls back to NextApi getSymbolDerivativesData",
+}
+
+
+def nse_url_fix(url):
+    """Rewrite a legacy nseindia.com API URL to the live www.nseindia.in site.
+
+    Also maps the retired `/api/equity-stockIndices?index=<X>` route onto its
+    live NextApi replacement. Anything it does not recognise is returned
+    untouched, so archive hosts, niftyindices.com and the NSE MCP endpoints are
+    unaffected.
+    """
+    if not isinstance(url, str):
+        return url
+
+    for old in _NSE_OLD_HOSTS:
+        if url.startswith(old):
+            url = NSE_BASE + url[len(old):]
+            break
+
+    legacy = NSE_BASE + "/api/equity-stockIndices?index="
+    if url.startswith(legacy):
+        url = (NSE_BASE + "/api/NextApi/apiClient/marketWatchApi"
+               "?functionName=getIndicesData&symbol=" + url[len(legacy):])
+
+    return url
+
+
+def nse_payload_fix(payload):
+    """Flatten NextApi's doubly-nested envelope back to the legacy shape.
+
+    NextApi returns `{"data": {"aduCount":.., "data": [...], ..}}` where the old
+    equity-stockIndices route returned `{"data": [...], "advance": {...}, ..}`.
+    This lifts the inner dict up one level so `payload['data']` is the row list
+    again, and restores the two keys NSE renamed/retained under new names:
+      aduCount    -> also exposed as the old `advance`
+      chart30Path -> also exposed as the old `chart30dPath`
+    Payloads already in the legacy shape are returned untouched.
+    """
+    if not (isinstance(payload, dict) and isinstance(payload.get("data"), dict)):
+        return payload
+
+    inner = payload["data"]
+    if not isinstance(inner.get("data"), list):
+        return payload
+
+    merged = dict(inner)
+    for key, value in payload.items():
+        if key != "data":
+            merged.setdefault(key, value)
+
+    if "aduCount" in merged:
+        merged.setdefault("advance", merged["aduCount"])
+
+    for row in merged["data"]:
+        if isinstance(row, dict) and "chart30Path" in row:
+            row.setdefault("chart30dPath", row["chart30Path"])
+
+    return merged
+
+
 
 class NSEFetchError(Exception):
     """Raised by nsefetch() when an NSE endpoint can't be reached or doesn't
@@ -51,7 +160,7 @@ _nse_warmed = False
 api_headers = {
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.nseindia.com/option-chain",
+    "Referer": NSE_BASE + "/option-chain",
     "sec-fetch-dest": "empty",
     "sec-fetch-mode": "cors",
     "sec-fetch-site": "same-origin",
@@ -76,11 +185,11 @@ def _get_nse_session(force_refresh: bool = False):
         _nse_warmed = False
     if not _nse_warmed:
         try:
-            _nse_session.get("https://www.nseindia.com", timeout=20)
+            _nse_session.get(NSE_BASE, timeout=20)
             time.sleep(1.2)
-            _nse_session.get("https://www.nseindia.com/market-data/live-equity-market", timeout=20)
+            _nse_session.get(NSE_BASE + "/market-data/live-equity-market", timeout=20)
             time.sleep(1.2)
-            _nse_session.get("https://www.nseindia.com/option-chain", timeout=20)
+            _nse_session.get(NSE_BASE + "/option-chain", timeout=20)
             time.sleep(1.0)
             _nse_warmed = True
         except Exception as _e:
@@ -99,7 +208,7 @@ def _equity_stockindices_fallback(session):
     nse_get_advances_declines, nse_get_top_losers/gainers) keeps working
     unchanged."""
     r = session.get(
-        "https://www.nseindia.com/api/market-data-pre-open?key=FO",
+        NSE_BASE + "/api/market-data-pre-open?key=FO",
         headers=api_headers, timeout=30,
     )
     if r.status_code != 200:
@@ -131,8 +240,18 @@ def nsefetch(payload: str):
     session. Raises NSEFetchError on persistent failure instead of returning {}."""
     session = _get_nse_session()
 
-    if "equity-stockIndices" in payload and "SECURITIES" in payload:
-        return _equity_stockindices_fallback(session)
+    # Rewrite www.nseindia.com -> www.nseindia.in, and the retired
+    # equity-stockIndices route -> its NextApi replacement. Done here, once, so
+    # every caller (and any user code passing an old URL straight to nsefetch)
+    # is fixed at the same time.
+    original_payload = payload
+    payload = nse_url_fix(payload)
+
+    # Fail fast on the handful of routes that are dead on the new host too,
+    # instead of spending a re-warm + retry discovering it on every call.
+    for _route, _reason in _NSE_RETIRED_ROUTES.items():
+        if _route + "?" in payload:
+            raise NSEFetchError(f"nsefetch {payload}: {_route} is {_reason}")
 
     try:
         r = session.get(payload, headers=api_headers, timeout=30)
@@ -141,9 +260,15 @@ def nsefetch(payload: str):
             # before giving up.
             session = _get_nse_session(force_refresh=True)
             r = session.get(payload, headers=api_headers, timeout=30)
+        if r.status_code != 200 and "equity-stockIndices" in original_payload \
+                and "SECURITIES" in original_payload:
+            # Last resort for the F&O market-watch list: if NextApi itself is
+            # having a bad day, the pre-open endpoint carries the same
+            # per-symbol fields and gets reshaped into the same legacy shape.
+            return _equity_stockindices_fallback(session)
         if r.status_code == 200:
             try:
-                return r.json()
+                return nse_payload_fix(r.json())
             except ValueError as e:
                 raise NSEFetchError(
                     f"nsefetch {payload}: HTTP 200 but response body is not valid JSON ({e}); "
@@ -161,7 +286,7 @@ headers = {
     'Cache-Control': 'max-age=0',
     'DNT': '1',
     'Upgrade-Insecure-Requests': '1',
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.79 Safari/537.36',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     'Sec-Fetch-User': '?1',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9',
     'Sec-Fetch-Site': 'none',
@@ -171,7 +296,7 @@ headers = {
 }
 
 #Curl headers
-curl_headers = ''' -H "authority: beta.nseindia.com" -H "cache-control: max-age=0" -H "dnt: 1" -H "upgrade-insecure-requests: 1" -H "user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.117 Safari/537.36" -H "sec-fetch-user: ?1" -H "accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9" -H "sec-fetch-site: none" -H "sec-fetch-mode: navigate" -H "accept-encoding: gzip, deflate, br" -H "accept-language: en-US,en;q=0.9,hi;q=0.8" --compressed'''
+curl_headers = ''' -H "authority: www.nseindia.in" -H "cache-control: max-age=0" -H "dnt: 1" -H "upgrade-insecure-requests: 1" -H "user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" -H "sec-fetch-user: ?1" -H "accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9" -H "sec-fetch-site: none" -H "sec-fetch-mode: navigate" -H "accept-encoding: gzip, deflate, br" -H "accept-language: en-US,en;q=0.9,hi;q=0.8" --compressed'''
 
 run_time=datetime.datetime.now()
 
@@ -242,6 +367,73 @@ def nse_optionchain_scrapper(symbol):
     return payload
 
 
+def nse_optionchain_expiry(symbol, expiry):
+    """Option chain for ONE expiry, via NextApi `getOptionChainData`.
+
+    `nse_optionchain_scrapper()` uses `getSymbolDerivativesData`, which returns
+    every expiry in one call but carries NO `impliedVolatility` field at all and
+    no top-level `underlyingValue` -- which is why `oi_chain_builder()` reported
+    CALLS_IV/PUTS_IV as 0 for every strike (github.com/aeron7/nsepython #80).
+    Verified live: `getSymbolDerivativesData` returns 1195 NIFTY rows with no
+    `impliedVolatility` key; `getOptionChainData` returns 85 rows for one expiry
+    with real IV (e.g. 33.1, 37.24, 6.24) and `underlyingValue` at the top level.
+
+    Returns the same shape `nse_optionchain_scrapper()` produces, so it is a
+    drop-in for any code that consumed that:
+        {"data": [{"strikePrice":.., "expiryDate":.., "CE": {...}, "PE": {...}}],
+         "timestamp": .., "underlyingValue": ..}
+    Returns None (rather than raising) if the expiry has no chain, so callers
+    can fall back to the all-expiries endpoint.
+    """
+    sym = nsesymbolpurify(symbol)
+    url = (NSE_BASE + '/api/NextApi/apiClient/GetQuoteApi'
+           f'?functionName=getOptionChainData&symbol={sym}&params=expiryDate={expiry}')
+    try:
+        payload = nsefetch(url)
+    except NSEFetchError:
+        return None
+
+    if not payload or not isinstance(payload.get('data'), list):
+        return None
+
+    rows = []
+    for entry in payload['data']:
+        ce = entry.get('CE') or None
+        pe = entry.get('PE') or None
+
+        strike = entry.get('strikePrice')
+        if strike is None:
+            for leg in (ce, pe):
+                if leg and leg.get('strikePrice'):
+                    strike = leg.get('strikePrice')
+                    break
+        if strike is None:
+            continue
+
+        expiry_date = entry.get('expiryDates') or entry.get('expiryDate')
+        if not expiry_date:
+            for leg in (ce, pe):
+                if leg and leg.get('expiryDate'):
+                    expiry_date = leg.get('expiryDate')
+                    break
+
+        rows.append({
+            'strikePrice': strike,
+            'expiryDate': expiry_date,
+            'CE': ce if (ce and ce.get('identifier')) else None,
+            'PE': pe if (pe and pe.get('identifier')) else None,
+        })
+
+    if not rows:
+        return None
+
+    return {
+        'data': rows,
+        'timestamp': payload.get('timestamp', ''),
+        'underlyingValue': payload.get('underlyingValue', 0),
+    }
+
+
 def oi_chain_builder(symbol,expiry="latest",oi_mode="full"):
 
     if expiry == "latest":
@@ -251,7 +443,13 @@ def oi_chain_builder(symbol,expiry="latest",oi_mode="full"):
         else:
             return pd.DataFrame(), 0.0, ""
 
-    payload = nse_optionchain_scrapper(symbol)
+    # Prefer the single-expiry endpoint: it is the only one that carries
+    # impliedVolatility and a top-level underlyingValue (issue #80). Fall back
+    # to the all-expiries endpoint if it has nothing for this expiry, so the
+    # return shape and behaviour stay exactly as before.
+    payload = nse_optionchain_expiry(symbol, expiry)
+    if not payload:
+        payload = nse_optionchain_scrapper(symbol)
 
     if(oi_mode=='compact'):
         col_names = ['CALLS_OI','CALLS_Chng in OI','CALLS_Volume','CALLS_IV','CALLS_LTP','CALLS_Net Chng','Strike Price','PUTS_OI','PUTS_Chng in OI','PUTS_Volume','PUTS_IV','PUTS_LTP','PUTS_Net Chng']
